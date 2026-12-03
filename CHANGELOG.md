@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-03
+
 ### Added
 
 - Default directive order for `fastcache` (after `templates`, ahead of `invoke`/`handle`/`route` and the terminal handlers), so the Caddyfile needs no explicit `order` or `route` wrapper
@@ -111,7 +113,8 @@ No changes; same commit as v1.0.8.
 - CI workflow, code coverage reporting, and comprehensive test coverage
 - Documentation for PURGE racing, 304 merge conditions, and header handling
 
-[Unreleased]: https://github.com/frontyard/fastcache/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/frontyard/fastcache/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/frontyard/fastcache/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/frontyard/fastcache/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/frontyard/fastcache/compare/v1.0.10...v1.1.0
 [1.0.10]: https://github.com/frontyard/fastcache/compare/v1.0.9...v1.0.10
