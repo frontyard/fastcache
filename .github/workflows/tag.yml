@@ -14,9 +14,7 @@ on:
         default: true
 
 permissions:
-  contents: write       # push the changelog branch + the tag
-  pull-requests: write  # open and merge the changelog PR
-  checks: read          # wait on the PR's required checks
+  contents: write # required to push the tag
 
 jobs:
   checks:
@@ -47,75 +45,22 @@ jobs:
             exit 1
           fi
 
-      - name: update changelog
+      - name: validate changelog
         env:
           TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
-          set -e
           VERSION="${TAG#v}"
-          DATE="$(date -u +%F)"
-
-          if ! grep -q '^## \[Unreleased\]$' CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## [Unreleased]' heading"
+          if ! grep -q "^## \[${VERSION}\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [${VERSION}]' heading — run 'Prepare release' on dev and merge it to $(basename "$GITHUB_REF") first"
             exit 1
           fi
-
-          # Insert the release heading right after '## [Unreleased]'
-          sed -i "0,/^## \[Unreleased\]\$/s/^## \[Unreleased\]\$/&\n\n## [${VERSION}] - ${DATE}/" CHANGELOG.md
-
-          # Repoint the [Unreleased] link at the new tag and add a compare link for the release
-          PREV="$(sed -n 's|^\[Unreleased\]: .*/compare/\(v[^ ]*\)\.\.\.HEAD.*|\1|p' CHANGELOG.md | head -1)"
-          if [ -n "$PREV" ]; then
-            sed -i "s|^\[Unreleased\]: \(https://[^ ]*/compare/\)[^ ]*\$|[Unreleased]: \1${TAG}...HEAD\n[${VERSION}]: \1${PREV}...${TAG}|" CHANGELOG.md
-          else
-            echo "::warning::no '[Unreleased]' compare link found; adding a release link instead"
-            printf '[Unreleased]: https://github.com/%s/compare/%s...HEAD\n[%s]: https://github.com/%s/releases/tag/%s\n' \
-              "$REPO" "$TAG" "$VERSION" "$REPO" "$TAG" >> CHANGELOG.md
-          fi
-
-      - name: changelog PR
-        env:
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          BRANCH="${GITHUB_REF#refs/heads/}"
-          if [ "$BRANCH" = "$GITHUB_REF" ]; then
-            echo "::error::workflow was not dispatched on a branch (ref: $GITHUB_REF)"
-            exit 1
-          fi
-          # Direct pushes to the release branch are blocked by required code
-          # scanning — route the changelog commit through a PR so the merge
-          # lands via the normal protected path.
-          SCRATCH="changelog/$TAG"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$SCRATCH"
-          git add CHANGELOG.md
-          git commit -m "Update CHANGELOG.md for $TAG"
-          # -f: a scratch branch may linger from a failed earlier attempt.
-          git push -f origin "$SCRATCH"
-          # An open PR may also linger from a failed attempt — reuse it.
-          if ! gh pr view "$SCRATCH" >/dev/null 2>&1; then
-            gh pr create --base "$BRANCH" --head "$SCRATCH" \
-              --title "Update CHANGELOG.md for $TAG" \
-              --body "Automated changelog update for $TAG."
-          fi
-          # Required checks take a few seconds to register on the new branch —
-          # wait a beat so --watch doesn't exit before they appear.
-          sleep 30
-          gh pr checks "$SCRATCH" --watch --interval 30
-          gh pr merge --merge --delete-branch "$SCRATCH"
 
       - name: tag + push
         env:
           TAG: ${{ inputs.tag }}
         run: |
           set -e
-          BRANCH="${GITHUB_REF#refs/heads/}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin "$BRANCH"
-          git tag -a "$TAG" -m "Release $TAG" "origin/$BRANCH"
+          git tag -a "$TAG" -m "Release $TAG" "${{ github.sha }}"
           git push origin "refs/tags/$TAG"
