@@ -14,7 +14,9 @@ on:
         default: true
 
 permissions:
-  contents: write # required to push the tag
+  contents: write       # push the changelog branch + the tag
+  pull-requests: write  # open and merge the changelog PR
+  checks: read          # wait on the PR's required checks
 
 jobs:
   checks:
@@ -72,9 +74,10 @@ jobs:
               "$REPO" "$TAG" "$VERSION" "$REPO" "$TAG" >> CHANGELOG.md
           fi
 
-      - name: commit changelog
+      - name: changelog PR
         env:
           TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           BRANCH="${GITHUB_REF#refs/heads/}"
@@ -82,17 +85,33 @@ jobs:
             echo "::error::workflow was not dispatched on a branch (ref: $GITHUB_REF)"
             exit 1
           fi
+          # Direct pushes to the release branch are blocked by required code
+          # scanning — route the changelog commit through a PR so the merge
+          # lands via the normal protected path.
+          SCRATCH="changelog/$TAG"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$SCRATCH"
           git add CHANGELOG.md
           git commit -m "Update CHANGELOG.md for $TAG"
-          git push origin "HEAD:$BRANCH"
+          git push origin "$SCRATCH"
+          gh pr create --base "$BRANCH" --head "$SCRATCH" \
+            --title "Update CHANGELOG.md for $TAG" \
+            --body "Automated changelog update for $TAG."
+          # Required checks take a few seconds to register on the new branch —
+          # wait a beat so --watch doesn't exit before they appear.
+          sleep 30
+          gh pr checks "$SCRATCH" --watch --interval 30
+          gh pr merge --merge --delete-branch "$SCRATCH"
 
       - name: tag + push
         env:
           TAG: ${{ inputs.tag }}
         run: |
+          set -e
+          BRANCH="${GITHUB_REF#refs/heads/}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG" HEAD
+          git fetch origin "$BRANCH"
+          git tag -a "$TAG" -m "Release $TAG" "origin/$BRANCH"
           git push origin "refs/tags/$TAG"
