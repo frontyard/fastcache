@@ -45,11 +45,54 @@ jobs:
             exit 1
           fi
 
+      - name: update changelog
+        env:
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          VERSION="${TAG#v}"
+          DATE="$(date -u +%F)"
+
+          if ! grep -q '^## \[Unreleased\]$' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [Unreleased]' heading"
+            exit 1
+          fi
+
+          # Insert the release heading right after '## [Unreleased]'
+          sed -i "0,/^## \[Unreleased\]\$/s/^## \[Unreleased\]\$/&\n\n## [${VERSION}] - ${DATE}/" CHANGELOG.md
+
+          # Repoint the [Unreleased] link at the new tag and add a compare link for the release
+          PREV="$(sed -n 's|^\[Unreleased\]: .*/compare/\(v[^ ]*\)\.\.\.HEAD.*|\1|p' CHANGELOG.md | head -1)"
+          if [ -n "$PREV" ]; then
+            sed -i "s|^\[Unreleased\]: \(https://[^ ]*/compare/\)[^ ]*\$|[Unreleased]: \1${TAG}...HEAD\n[${VERSION}]: \1${PREV}...${TAG}|" CHANGELOG.md
+          else
+            echo "::warning::no '[Unreleased]' compare link found; adding a release link instead"
+            printf '[Unreleased]: https://github.com/%s/compare/%s...HEAD\n[%s]: https://github.com/%s/releases/tag/%s\n' \
+              "$REPO" "$TAG" "$VERSION" "$REPO" "$TAG" >> CHANGELOG.md
+          fi
+
+      - name: commit changelog
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          if [ "$BRANCH" = "$GITHUB_REF" ]; then
+            echo "::error::workflow was not dispatched on a branch (ref: $GITHUB_REF)"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "Update CHANGELOG.md for $TAG"
+          git push origin "HEAD:$BRANCH"
+
       - name: tag + push
         env:
           TAG: ${{ inputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG" "${{ github.sha }}"
+          git tag -a "$TAG" -m "Release $TAG" HEAD
           git push origin "refs/tags/$TAG"

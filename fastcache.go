@@ -39,6 +39,7 @@ import (
 
 func init() {
 	caddy.RegisterModule(new(FastCache))
+	httpcaddyfile.RegisterDirectiveOrder("fastcache", httpcaddyfile.After, "templates")
 	httpcaddyfile.RegisterHandlerDirective("fastcache", parseFastCache)
 }
 
