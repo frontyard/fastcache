@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -3741,6 +3742,31 @@ func TestParseFastCache(t *testing.T) {
 	bad := caddyfile.NewTestDispenser("fastcache {\n\tbogus_opt x\n}")
 	if _, err := parseFastCache(httpcaddyfile.Helper{Dispenser: bad}); err == nil {
 		t.Fatal("expected parse error for bad option")
+	}
+}
+
+// TestDirectiveOrder: the directive adapts at site level without an `order`
+// global option and sorts ahead of the terminal responder.
+func TestDirectiveOrder(t *testing.T) {
+	adapter := caddyconfig.GetAdapter("caddyfile")
+	if adapter == nil {
+		t.Fatal("caddyfile adapter not registered")
+	}
+
+	out, _, err := adapter.Adapt([]byte(`http://127.0.0.1:9080 {
+	fastcache {
+		path `+t.TempDir()+`
+	}
+	respond OK
+}`), nil)
+	if err != nil {
+		t.Fatalf("adapt without explicit order: %v", err)
+	}
+
+	fc := bytes.Index(out, []byte(`"handler":"fastcache"`))
+	resp := bytes.Index(out, []byte(`"handler":"static_response"`))
+	if fc < 0 || resp < 0 || fc > resp {
+		t.Fatalf("expected fastcache before static_response in adapted routes: %s", out)
 	}
 }
 

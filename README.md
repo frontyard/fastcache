@@ -27,12 +27,12 @@ the cache survives restarts.
 
 ## Why
 
-`caddy + souin` benchmarks around 40–50k req/s where nginx
-`proxy_cache` does ~200–240k. Storage contributes <1% of request latency — the
-gap is per-hit middleware machinery, and the souin `Storer` interface returns
-`[]byte`, which makes sendfile impossible. This module owns the whole request
-path instead: lock-free hits, RAM-resident bodies, disk bodies served through
-`ServeContent`/`io.Copy` on a real file.
+`caddy + souin` benchmarks around 40–50k req/s where nginx `proxy_cache`
+does ~200–240k. Storage contributes <1% of request latency — the gap is
+per-hit middleware machinery, and the souin `Storer` interface returns
+`[]byte`, which makes sendfile impossible. This module owns the whole
+request path instead: lock-free hits, RAM-resident bodies, disk bodies
+served through `ServeContent`/`io.Copy` on a real file.
 
 ## Building Caddy with fastcache
 
@@ -78,25 +78,26 @@ COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 
 ```caddyfile
 http://localhost:9083 {
-    route {
-        fastcache {
-            path                     /var/cache/fastcache
-            memory_size              64MB
-            disk_size                1GB
-            ttl                      1h
-            stale_while_revalidate   30s
-            max_items                100000
-            vary                     Accept-Encoding
-            purge_allow              10.0.0.0/8
-        }
-        reverse_proxy localhost:9081
+    fastcache {
+        path                     /var/cache/fastcache
+        memory_size              64MB
+        disk_size                1GB
+        ttl                      1h
+        stale_while_revalidate   30s
+        max_items                100000
+        vary                     Accept-Encoding
+        purge_allow              10.0.0.0/8
     }
+    reverse_proxy localhost:9081
 }
 ```
 
-`fastcache` must sit inside a `route` block (or otherwise before) the upstream
-handler — on a miss it wraps the response writer and tees the upstream response
-into the cache while streaming it to the client.
+`fastcache` has a default directive order — it runs after `templates`,
+ahead of `invoke`/`handle`/`route` and the terminal handlers — so no
+explicit `order` or `route` wrapper is needed to put it in front of the
+upstream. Wrap it in `route` only when ordering it against sibling
+directives. On a miss it wraps the response writer and tees the upstream
+response into the cache while streaming it to the client.
 
 ### Options
 
@@ -110,9 +111,9 @@ into the cache while streaming it to the client.
 | `ttl`                         | `1h`                   | Fallback freshness when the response carries no `max-age`/`s-maxage`/`Expires`                                                                                                           |
 | `stale_while_revalidate`      | `0` (off)              | Serve an expired entry while one background refresh runs                                                                                                                                 |
 | `stale_if_error`              | `0` (off)              | Retain expired entries this long as upstream-failure fallback (see below)                                                                                                                |
-| `status_ttl`                  | none                   | Per-status freshness cap: `status_ttl <code>... <duration>` (repeatable); bounds even explicit upstream freshness — `0` disables storing that status                                   |
+| `status_ttl`                  | none                   | Per-status freshness cap: `status_ttl <code>... <duration>` (repeatable); bounds even explicit upstream freshness — `0` disables storing that status                                     |
 | `revalidate_timeout`          | `30s`                  | Bound on any single upstream revalidation — and on a fill whose client went away (`0` = unbounded)                                                                                       |
-| `lock_timeout`                | `30s`                  | How long a coalesced request may wait on an in-flight fill/revalidation (nginx `proxy_cache_lock_timeout`); on expiry it fetches upstream itself (`0` = unbounded)                      |
+| `lock_timeout`                | `30s`                  | How long a coalesced request may wait on an in-flight fill/revalidation (nginx `proxy_cache_lock_timeout`); on expiry it fetches upstream itself (`0` = unbounded)                       |
 | `cache_key`                   | `{host}{requestURI}`   | Cache key as a caddy placeholder template, e.g. `{http.request.host}{http.request.uri.path}`                                                                                             |
 | `match_header`                | none                   | Store only responses whose header `<name>` equals one of the given values (repeatable)                                                                                                   |
 | `vary`                        | none                   | Whitelist of `Vary` header names to key on                                                                                                                                               |
@@ -238,9 +239,10 @@ retention window: an entry lives until `expiry + max(swr, sie)`.
   upstream response, plus the variants of any `Location`/`Content-Location`
   URIs the response points at (RFC 9111 §4.4).
 - **Stored:** responses to GET/HEAD that are cacheable under the shared-cache
-  rules and carry a heuristically cacheable status (RFC 9111 §3): `200, 203,
-  204, 300, 301, 308, 404, 405, 410, 414, 501`. `206` is deliberately excluded —
-  a partial body must never become a stored variant. Upstream `no-store`,
+  rules and carry a heuristically cacheable status (RFC 9111 §3): `200,
+  203, 204, 300, 301, 308, 404, 405, 410, 414, 501`. `206` is deliberately
+  excluded — a partial body must never become a stored variant. Upstream
+  `no-store`,
   `private`, `no-cache`, `Vary: *`, and `Set-Cookie` are respected (the last
   unless `store_set_cookie` is set). A response `no-cache` is never stored —
   it forbids reuse without successful revalidation, which the index has no
@@ -303,7 +305,7 @@ localhost:2020 {
 | `fastcache_requests_total`      | counter | `name`, `result`: `hit` `stale` `miss` `bypass` `purged` `revalidated`   |
 | `fastcache_revalidations_total` | counter | `name`, `result`: `ok` `not_modified` (304 merge) `error`                |
 | `fastcache_evictions_total`     | counter | `name`, `reason`: `expired` `disk` `count` `memory` `purge` `invalidate` |
-| `fastcache_flight_events_total` | counter | `name`, `event`: `lock_timeout` (follower escaped a stuck leader) `detached` (fill outlived its client) `abandoned` (detached fill hit `revalidate_timeout`) |
+| `fastcache_flight_events_total` | counter | `name`, `event`: `lock_timeout` `detached` `abandoned`                   |
 | `fastcache_entries`             | gauge   | `name`                                                                   |
 | `fastcache_bytes`               | gauge   | `name`, `tier`: `memory` `disk`                                          |
 
@@ -311,10 +313,13 @@ localhost:2020 {
 `name=""`. Label sets are bounded (no per-key labels). Multiple `fastcache`
 instances in one config share the collectors: counters split per name,
 same-named instances aggregate, and gauges sum live instances per name.
+Flight events: `lock_timeout` is a follower escaping a stuck leader,
+`detached` a fill that outlived its client, `abandoned` a detached fill
+hitting `revalidate_timeout`.
 
 A Grafana dashboard over these metrics:
 
-![Grafana dashboard: cache entries, outcome share, revalidation and upstream-error gauges, request rate by outcome, evictions by reason, hit ratio](docs/grafana-dashboard.png)
+![Grafana dashboard](docs/grafana-dashboard.png)
 
 ## Architecture
 
@@ -329,10 +334,11 @@ A Grafana dashboard over these metrics:
 
 ### Keying and variants
 
-A request maps to `host + requestURI` → a *mapping* → a *variant set* keyed by
-the values of the whitelisted `vary` headers on the stored response. One URL can
-therefore hold multiple negotiated variants; PURGE drops the whole set. If the
-upstream changes its `Vary` list for a URL, the old mapping and all its variants
+A request maps to `host + requestURI` → a *mapping* → a *variant set*
+keyed by the values of the whitelisted `vary` headers on the stored
+response. One URL can therefore hold multiple negotiated variants; PURGE
+drops the whole set. If the upstream changes its `Vary` list for a URL,
+the old mapping and all its variants
 are invalidated and rebuilt under the new list — a stale variant key would
 otherwise be unreachable forever.
 
@@ -358,8 +364,8 @@ unreachable index. Body and meta files are written `0640` (shard dirs
 
 The hit path takes no locks:
 
-- `mapping.variants` is a `sync.Map`; `entry.body` is an `atomic.Pointer[[]byte]`
-  (swap on promotion/demotion).
+- `mapping.variants` is a `sync.Map`; `entry.body` is an
+  `atomic.Pointer[[]byte]` (swap on promotion/demotion).
 - `mappingMu` serializes only mapping lifecycle (create/delete-last-variant),
   so a mapping can't vanish under a concurrent commit.
 - Every `entry` field is immutable after commit or atomically swappable
@@ -477,13 +483,13 @@ the quiet machine confirms the apparent regression in the first
 default-config run (151k, stale binary, omitted) was ambient noise,
 not code.
 
-- `ab` saturates at ~50k req/s (single-threaded client) — the wrk column is the
-  measurement.
+- `ab` saturates at ~50k req/s (single-threaded client) — the wrk column
+  is the measurement.
 - Latency (run 6): fastcache 290µs mean / 2.06ms p99 vs nginx 244µs / 618µs.
   The residual gap is Caddy's per-request HTTP stack, not the cache.
-- fastcache beats `file_server` 1.7–3.3× — a RAM hit is cheaper than per-request
-  open/stat/sendfile (the ratio narrows under GOGC=400 since the file-server
-  path allocates heavily too).
+- fastcache beats `file_server` 1.7–3.3× — a RAM hit is cheaper than
+  per-request open/stat/sendfile (the ratio narrows under GOGC=400 since
+  the file-server path allocates heavily too).
 
 ### 3 MiB body — the sendfile workload
 
