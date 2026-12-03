@@ -401,6 +401,60 @@ func TestPurgeAbortsInflightCommit(t *testing.T) {
 	}
 }
 
+// TestUnrelatedInvalidationKeepsInflightCommit: a successful unsafe request
+// on one URL must not abort an in-flight fill of a different URL —
+// otherwise a stream of cheap POSTs keeps anything from being stored.
+func TestUnrelatedInvalidationKeepsInflightCommit(t *testing.T) {
+	fc := newTestCache(t, nil)
+
+	var calls atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	slow := handlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		calls.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("part1"))
+		close(started)
+		<-release
+		_, _ = w.Write([]byte("part2"))
+
+		return nil
+	})
+
+	ra := httptest.NewRequest(http.MethodGet, "http://example.com/a", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = fc.ServeHTTP(httptest.NewRecorder(), ra, slow)
+	}()
+
+	<-started
+
+	ok := handlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+
+		return nil
+	})
+	for range 50 {
+		pr := httptest.NewRequest(http.MethodPost, "http://example.com/b", nil)
+		_ = fc.ServeHTTP(httptest.NewRecorder(), pr, ok)
+	}
+
+	close(release)
+	<-done
+
+	if _, _, found, _ := fc.idx.lookup(ra); !found {
+		t.Fatal("POST to /b aborted the in-flight fill of /a")
+	}
+
+	get(t, fc, "/a", nil, slow)
+	if calls.Load() != 1 {
+		t.Fatalf("expected /a served from cache, upstream calls=%d", calls.Load())
+	}
+}
+
 // TestMultiValuedHeaders: repeated Cache-Control and Vary field lines fold
 // per RFC 9110 §5.3 and must be parsed as one comma-joined value.
 func TestMultiValuedHeaders(t *testing.T) {
@@ -820,7 +874,7 @@ func TestRestartRebuild(t *testing.T) {
 }
 
 // TestRebuildRejectsOldMagic: metas written under a previous format version
-// (FCH1) carry stale varyKey encodings — they must be rejected and their
+// (FCH2) carry stale key encodings — they must be rejected and their
 // files reaped rather than loaded as unreachable entries.
 func TestRebuildRejectsOldMagic(t *testing.T) {
 	fc := newTestCache(t, nil)
@@ -840,7 +894,7 @@ func TestRebuildRejectsOldMagic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copy(data[:4], "FCH1")
+	copy(data[:4], "FCH2")
 	if err := os.WriteFile(metaPath, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1406,7 +1460,7 @@ func TestRestoreAfterRestart(t *testing.T) {
 	defer fc2.idx.stop()
 
 	for range 3 {
-		if fc2.idx.purge("example.comhttp://example.com/", "purge") != 1 {
+		if fc2.idx.purge("http://example.comhttp://example.com/", "purge") != 1 {
 			t.Fatal("expected one variant to purge")
 		}
 
@@ -3505,6 +3559,126 @@ func TestRefresh304Deleted(t *testing.T) {
 	}
 }
 
+// TestRefresh304SetCookie: a 304 carrying Set-Cookie must not merge it
+// into the shared entry — the requester gets its cookie, the entry is
+// dropped, and later visitors never see it.
+func TestRefresh304SetCookie(t *testing.T) {
+	fc := newTestCache(t, func(fc *FastCache) {
+		fc.TTL = "50ms"
+		fc.StaleIfError = "10s"
+	})
+
+	var calls atomic.Int64
+	next := handlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		n := calls.Add(1)
+		w.Header().Set("Cache-Control", "public")
+		w.Header().Set("ETag", `"v1"`)
+		if n == 2 {
+			w.Header().Set("Set-Cookie", "sid=alice")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		_, _ = w.Write([]byte("body"))
+		return nil
+	})
+
+	get(t, fc, "/", nil, next)
+	time.Sleep(80 * time.Millisecond)
+
+	// Synchronous revalidation (outside SWR): upstream answers 304 with
+	// the requester's session cookie.
+	w := get(t, fc, "/", http.Header{"Cookie": {"sid=alice"}}, next)
+	if w.Body.String() != "body" || w.Header().Get("Set-Cookie") != "sid=alice" {
+		t.Fatalf("requester should get the body and its own cookie, got %q / %q",
+			w.Body.String(), w.Header().Get("Set-Cookie"))
+	}
+
+	w = get(t, fc, "/", nil, next)
+	if sc := w.Header().Get("Set-Cookie"); sc != "" {
+		t.Fatalf("Set-Cookie from a 304 leaked to another client: %q", sc)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("entry should have been dropped and refetched, got %d upstream calls", got)
+	}
+}
+
+// TestRefresh304Private: a 304 marking the response private (here via the
+// background SWR refresh) makes the entry unstorable — it is dropped
+// instead of being refreshed.
+func TestRefresh304Private(t *testing.T) {
+	fc := newTestCache(t, func(fc *FastCache) {
+		fc.TTL = "50ms"
+		fc.StaleWhileRevalidate = "5s"
+	})
+
+	var calls atomic.Int64
+	next := handlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		n := calls.Add(1)
+		w.Header().Set("ETag", `"v1"`)
+		if n == 2 {
+			w.Header().Set("Cache-Control", "private, max-age=60")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		w.Header().Set("Cache-Control", "public")
+		_, _ = w.Write([]byte("body"))
+		return nil
+	})
+
+	get(t, fc, "/", nil, next)
+	time.Sleep(80 * time.Millisecond)
+
+	get(t, fc, "/", nil, next) // stale serve; background refresh gets the private 304
+	waitFor(t, "entry dropped after private 304", func() bool {
+		n := 0
+		fc.idx.entries.Range(func(_, _ any) bool { n++; return true })
+		return calls.Load() == 2 && n == 0
+	})
+
+	w := get(t, fc, "/", nil, next)
+	if strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+		t.Fatalf("private 304 should not leave a servable entry, got %q", w.Header().Get("Cache-Status"))
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("expected a refetch after the dropped entry, got %d upstream calls", got)
+	}
+}
+
+// TestRefresh304SetCookieOptIn: with store_set_cookie the operator opted in
+// to sharing cookies — a 304's Set-Cookie merges like any other field.
+func TestRefresh304SetCookieOptIn(t *testing.T) {
+	fc := newTestCache(t, func(fc *FastCache) {
+		fc.TTL = "50ms"
+		fc.StaleIfError = "10s"
+		fc.StoreSetCookie = true
+	})
+
+	var calls atomic.Int64
+	next := handlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		n := calls.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("ETag", `"v1"`)
+		if n == 2 {
+			w.Header().Set("Set-Cookie", "shared=1")
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		w.Header().Set("Cache-Control", "public")
+		_, _ = w.Write([]byte("body"))
+		return nil
+	})
+
+	get(t, fc, "/", nil, next)
+	time.Sleep(80 * time.Millisecond)
+	get(t, fc, "/", nil, next)
+
+	w := get(t, fc, "/", nil, next)
+	if w.Header().Get("Set-Cookie") != "shared=1" || calls.Load() != 2 {
+		t.Fatalf("opted-in 304 Set-Cookie should merge and stay cached, got %q after %d calls",
+			w.Header().Get("Set-Cookie"), calls.Load())
+	}
+}
+
 // TestProxyAuthorizationBypass: proxy credentials mark the request as
 // connection-specific — its response must not be stored or served.
 func TestProxyAuthorizationBypass(t *testing.T) {
@@ -3595,6 +3769,132 @@ func TestPurgeLocationInvalidation(t *testing.T) {
 
 	if calls.Load() != 7 {
 		t.Fatalf("expected 7 upstream calls, got %d", calls.Load())
+	}
+}
+
+// TestSchemeSplitsCacheKey: a scheme-dependent response (an HTTP->HTTPS
+// redirect) stored for a plain-HTTP request must not be served to HTTPS
+// requests for the same host and path.
+func TestSchemeSplitsCacheKey(t *testing.T) {
+	fc := newTestCache(t, nil)
+
+	var calls atomic.Int64
+	next := handlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		calls.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		if r.TLS == nil {
+			w.Header().Set("Location", "https://example.com/")
+			w.WriteHeader(http.StatusMovedPermanently)
+
+			return nil
+		}
+		_, _ = w.Write([]byte("secure"))
+
+		return nil
+	})
+
+	serve := func(target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.RequestURI = r.URL.RequestURI() // origin-form, as a real server sees it
+		w := httptest.NewRecorder()
+		if err := fc.ServeHTTP(w, r, next); err != nil {
+			t.Fatal(err)
+		}
+
+		return w
+	}
+
+	if w := serve("http://example.com/"); w.Code != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 over HTTP, got %d", w.Code)
+	}
+	if w := serve("http://example.com/"); !strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+		t.Fatal("HTTP redirect should be cached")
+	}
+
+	w := serve("https://example.com/")
+	if w.Code != http.StatusOK || w.Body.String() != "secure" {
+		t.Fatalf("HTTPS request served the HTTP entry: %d %q", w.Code, w.Body.String())
+	}
+	if strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+		t.Fatal("HTTPS request should miss")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 upstream calls, got %d", calls.Load())
+	}
+
+	if w := serve("https://example.com/"); w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+		t.Fatal("HTTPS response should be cached under its own key")
+	}
+}
+
+// TestPurgeLocationCrossOrigin: Location and Content-Location targets on
+// another origin (host, port or scheme) are never invalidated (RFC 9111 §4.4).
+func TestPurgeLocationCrossOrigin(t *testing.T) {
+	fc := newTestCache(t, nil)
+
+	var calls atomic.Int64
+	next := handlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		calls.Add(1)
+		if r.Method == http.MethodPost {
+			w.Header().Set("Location", r.URL.Query().Get("loc"))
+			w.Header().Set("Content-Location", r.URL.Query().Get("cloc"))
+			w.WriteHeader(http.StatusFound)
+
+			return nil
+		}
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		_, _ = w.Write([]byte("x"))
+
+		return nil
+	})
+
+	// Origin-form requests, as a server sees them.
+	req := func(method, host, target string) *http.Request {
+		r := httptest.NewRequest(method, "http://"+host+target, nil)
+		r.RequestURI = target
+		r.URL.Scheme, r.URL.Host = "", ""
+
+		return r
+	}
+	getHost := func(host, target string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := req(http.MethodGet, host, target)
+		w := httptest.NewRecorder()
+		if err := fc.ServeHTTP(w, r, next); err != nil {
+			t.Fatal(err)
+		}
+
+		return w
+	}
+
+	getHost("other.example", "/x")
+	getHost("example.com", "/y")
+	getHost("example.com", "/z")
+	getHost("EXAMPLE.com", "/same")
+
+	for _, q := range []string{
+		"loc=http://other.example/x&cloc=http://example.com:8080/y",
+		"loc=https://example.com/z&cloc=//other.example/x",
+	} {
+		r := req(http.MethodPost, "example.com", "/u?"+q)
+		if err := fc.ServeHTTP(httptest.NewRecorder(), r, next); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, c := range [][2]string{{"other.example", "/x"}, {"example.com", "/y"}, {"example.com", "/z"}} {
+		if w := getHost(c[0], c[1]); !strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+			t.Errorf("%s%s invalidated by a cross-origin Location", c[0], c[1])
+		}
+	}
+
+	// Same origin with a differently-cased host is still invalidated.
+	r := req(http.MethodPost, "EXAMPLE.com", "/u?loc=http://example.COM/same")
+	if err := fc.ServeHTTP(httptest.NewRecorder(), r, next); err != nil {
+		t.Fatal(err)
+	}
+	if w := getHost("EXAMPLE.com", "/same"); strings.HasPrefix(w.Header().Get("Cache-Status"), "fastcache; hit") {
+		t.Error("same-origin Location target not invalidated")
 	}
 }
 

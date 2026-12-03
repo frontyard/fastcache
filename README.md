@@ -101,27 +101,27 @@ response into the cache while streaming it to the client.
 
 ### Options
 
-| Option                        | Default                | Meaning                                                                                                                                                                                  |
-|-------------------------------|------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `path`                        | `/var/cache/fastcache` | Directory for body files + `.meta` sidecars                                                                                                                                              |
-| `name`                        | none                   | Instance name for the `name` metric label; unnamed instances aggregate under `name=""`                                                                                                   |
-| `memory_size`                 | `64MB`                 | RAM body-tier budget (humanize sizes or bytes); `0` = disk-only mode                                                                                                                     |
-| `disk_size`                   | `1GB`                  | Disk-tier budget; `0` = RAM-only mode (no files, no persistence)                                                                                                                         |
-| `max_items`                   | unlimited              | Cap on cached entries                                                                                                                                                                    |
-| `ttl`                         | `1h`                   | Fallback freshness when the response carries no `max-age`/`s-maxage`/`Expires`                                                                                                           |
-| `stale_while_revalidate`      | `0` (off)              | Serve an expired entry while one background refresh runs                                                                                                                                 |
-| `stale_if_error`              | `0` (off)              | Retain expired entries this long as upstream-failure fallback (see below)                                                                                                                |
-| `status_ttl`                  | none                   | Per-status freshness cap: `status_ttl <code>... <duration>` (repeatable); bounds even explicit upstream freshness — `0` disables storing that status                                     |
-| `revalidate_timeout`          | `30s`                  | Bound on any single upstream revalidation — and on a fill whose client went away (`0` = unbounded)                                                                                       |
-| `lock_timeout`                | `30s`                  | How long a coalesced request may wait on an in-flight fill/revalidation (nginx `proxy_cache_lock_timeout`); on expiry it fetches upstream itself (`0` = unbounded)                       |
-| `cache_key`                   | `{host}{requestURI}`   | Cache key as a caddy placeholder template, e.g. `{http.request.host}{http.request.uri.path}`                                                                                             |
-| `match_header`                | none                   | Store only responses whose header `<name>` equals one of the given values (repeatable)                                                                                                   |
-| `vary`                        | none                   | Whitelist of `Vary` header names to key on                                                                                                                                               |
-| `disable_touch_on_hit`        | off                    | Skip the LRU timestamp update on hits (rarely needed — the touch is a coarse atomic write)                                                                                               |
-| `purge_allow`                 | loopback only          | IPs/CIDRs allowed to send `PURGE`                                                                                                                                                        |
-| `honor_request_cache_control` | off                    | Honor client `no-cache`/`no-store`/`Pragma` as a bypass (default ignores them, nginx-style)                                                                                              |
-| `promote_below`               | `16KB`                 | Only bodies up to this size promote to the RAM tier; larger ones always serve via sendfile. `0` = never promote                                                                          |
-| `store_set_cookie`            | off                    | Store responses carrying `Set-Cookie`. Off by default: a stored cookie is replayed to every later client (session fixation). Only enable for upstreams whose Set-Cookie is safe to share |
+| Option                        | Default                         | Meaning                                                                                                                                                                                  |
+|-------------------------------|---------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `path`                        | `/var/cache/fastcache`          | Directory for body files + `.meta` sidecars                                                                                                                                              |
+| `name`                        | none                            | Instance name for the `name` metric label; unnamed instances aggregate under `name=""`                                                                                                   |
+| `memory_size`                 | `64MB`                          | RAM body-tier budget (humanize sizes or bytes); `0` = disk-only mode                                                                                                                     |
+| `disk_size`                   | `1GB`                           | Disk-tier budget; `0` = RAM-only mode (no files, no persistence)                                                                                                                         |
+| `max_items`                   | unlimited                       | Cap on cached entries                                                                                                                                                                    |
+| `ttl`                         | `1h`                            | Fallback freshness when the response carries no `max-age`/`s-maxage`/`Expires`                                                                                                           |
+| `stale_while_revalidate`      | `0` (off)                       | Serve an expired entry while one background refresh runs                                                                                                                                 |
+| `stale_if_error`              | `0` (off)                       | Retain expired entries this long as upstream-failure fallback (see below)                                                                                                                |
+| `status_ttl`                  | none                            | Per-status freshness cap: `status_ttl <code>... <duration>` (repeatable); bounds even explicit upstream freshness — `0` disables storing that status                                     |
+| `revalidate_timeout`          | `30s`                           | Bound on any single upstream revalidation — and on a fill whose client went away (`0` = unbounded)                                                                                       |
+| `lock_timeout`                | `30s`                           | How long a coalesced request may wait on an in-flight fill/revalidation (nginx `proxy_cache_lock_timeout`); on expiry it fetches upstream itself (`0` = unbounded)                       |
+| `cache_key`                   | `{scheme}://{host}{requestURI}` | Cache key as a caddy placeholder template, e.g. `{http.request.scheme}://{http.request.host}{http.request.uri.path}`                                                                     |
+| `match_header`                | none                            | Store only responses whose header `<name>` equals one of the given values (repeatable)                                                                                                   |
+| `vary`                        | none                            | Whitelist of `Vary` header names to key on                                                                                                                                               |
+| `disable_touch_on_hit`        | off                             | Skip the LRU timestamp update on hits (rarely needed — the touch is a coarse atomic write)                                                                                               |
+| `purge_allow`                 | loopback only                   | IPs/CIDRs allowed to send `PURGE`                                                                                                                                                        |
+| `honor_request_cache_control` | off                             | Honor client `no-cache`/`no-store`/`Pragma` as a bypass (default ignores them, nginx-style)                                                                                              |
+| `promote_below`               | `16KB`                          | Only bodies up to this size promote to the RAM tier; larger ones always serve via sendfile. `0` = never promote                                                                          |
+| `store_set_cookie`            | off                             | Store responses carrying `Set-Cookie`. Off by default: a stored cookie is replayed to every later client (session fixation). Only enable for upstreams whose Set-Cookie is safe to share |
 
 `path` must be a dedicated directory per `fastcache` block — the cache owns
 its contents (rebuild removes orphaned fastcache files; foreign files are
@@ -133,7 +133,7 @@ warning at provision.
 
 ```caddyfile
 # Key on path + one query param, ignoring all others
-cache_key {http.request.host}{http.request.uri.path}?lang={query.lang}
+cache_key {http.request.scheme}://{http.request.host}{http.request.uri.path}?lang={query.lang}
 
 # Cache only responses the upstream opted into
 match_header X-Cacheable yes true
@@ -219,7 +219,9 @@ retention window: an entry lives until `expiry + max(swr, sie)`.
   re-fetch. A 304 only merges when it answers the entry's own validators or
   a client `If-None-Match` naming the stored ETag; a bare `*` proves a
   representation exists upstream, not that ours is current, so it is never
-  merged.
+  merged. A 304 that makes the entry unstorable — `no-store`, `private`, or
+  `Set-Cookie` without `store_set_cookie` — is never merged either: the
+  requester gets the body with the 304's headers and the entry is dropped.
 - Every revalidation — background refresh or synchronous — is bounded by
   `revalidate_timeout` on a context detached from the triggering request,
   so a hung upstream can't leak the goroutine or pin the coalescing flight.
@@ -270,8 +272,12 @@ retention window: an entry lives until `expiry + max(swr, sie)`.
   belongs to caddy's own route matchers; just place `fastcache` inside a
   `handle` block.)
 - **cache_key** accepts caddy placeholders resolved per request, e.g.
-  `cache_key {http.request.host}{http.request.uri.path}` to ignore the query
-  string, or add `{http.request.method}`/header values to split entries.
+  `cache_key {http.request.scheme}://{http.request.host}{http.request.uri.path}`
+  to ignore the query string, or add `{http.request.method}`/header values to
+  split entries. The default key includes the request scheme; a custom
+  template should include `{http.request.scheme}` too whenever one block
+  serves both HTTP and HTTPS — otherwise a scheme-dependent response (e.g. an
+  HTTP→HTTPS redirect) cached for one scheme is served for the other.
 - **Conditionals:** `If-None-Match` uses weak comparison (`W/"x"` matches
   `"x"`); `If-Match` uses strong comparison — a weak stored ETag satisfies
   nothing, `*` matches any stored entity, and a mismatch is a `412`.
@@ -344,7 +350,7 @@ otherwise be unreachable forever.
 
 ### On-disk format
 
-Each entry is a **body file plus a `.meta` sidecar** (magic `FCH2` — format
+Each entry is a **body file plus a `.meta` sidecar** (magic `FCH3` — format
 version; older-version metas are rejected and reaped at rebuild — length,
 gob-encoded headers/status/timestamps) under `path/<xx>/` — a 256-way shard
 derived from the key hash, so no single directory accumulates millions of

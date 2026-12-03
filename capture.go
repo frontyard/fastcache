@@ -53,7 +53,7 @@ type captureWriter struct {
 	wrote    bool   // headers/body already committed to the client
 	swallow  bool   // a stale fallback was served; drop upstream output
 	hijacked bool   // downstream was hijacked mid-capture; never commit
-	purgeAt  uint64 // purgeSeq snapshot at capture start; a bump aborts the commit
+	purgeAt  uint64 // purgeGen(base) snapshot at capture start; a bump aborts the commit
 
 	// fallback is a stale entry to serve when upstream fails (stale_if_error).
 	fallback *entry
@@ -85,7 +85,7 @@ type captureWriter struct {
 
 func newCaptureWriter(fc *FastCache, rw http.ResponseWriter, r *http.Request, base string) *captureWriter {
 	cw := &captureWriter{ix: fc.idx, fc: fc, req: r, base: base, status: http.StatusOK, declared: -1,
-		hdr: http.Header{}, purgeAt: fc.idx.purgeSeq.Load()}
+		hdr: http.Header{}, purgeAt: fc.idx.purgeGen(base).Load()}
 	cw.rwP.Store(&rw)
 
 	return cw
@@ -131,7 +131,25 @@ func (cw *captureWriter) decide(status int) {
 	if status == http.StatusNotModified && cw.reval != nil && cw.ownVal {
 		cw.swallow = true
 		cw.merged304 = true
-		cw.ix.refresh304(cw.reval, cw.hdr)
+		merged, kept := cw.ix.refresh304(cw.reval, cw.hdr)
+		if !kept {
+			// The 304 made the entry unstorable (private, no-store, or a
+			// Set-Cookie): this client gets the body with the 304's headers,
+			// then the entry is dropped so nobody else is served them.
+			if ce := cw.fc.logger.Check(zap.DebugLevel, "304 made entry unstorable; dropping it"); ce != nil {
+				ce.Write(zap.String("key", cw.reval.key))
+			}
+			if serr := cw.fc.serveEntryHeaders(cw.writer(), serveReq, cw.reval, merged, cw.next,
+				time.Now().UnixNano(), "fwd=stale"); serr != nil {
+				if ce := cw.fc.logger.Check(zap.DebugLevel, "cannot serve revalidated entry"); ce != nil {
+					ce.Write(zap.String("key", cw.reval.key), zap.Error(serr))
+				}
+			}
+			cw.ix.deleteEntry(cw.reval)
+
+			return
+		}
+
 		if ce := cw.fc.logger.Check(zap.DebugLevel, "revalidated entry via 304 merge"); ce != nil {
 			ce.Write(zap.String("key", cw.reval.key))
 		}
@@ -415,7 +433,7 @@ func (cw *captureWriter) Close(handlerErr error) {
 	if handlerErr != nil || cw.failed || cw.hijacked ||
 		(cw.declared >= 0 && cw.declared != cw.bodySize) ||
 		cw.req.Context().Err() != nil ||
-		cw.ix.purgeSeq.Load() != cw.purgeAt {
+		cw.ix.purgeGen(cw.base).Load() != cw.purgeAt {
 		// A purge or unsafe-method invalidation raced this capture —
 		// committing now would resurrect just-purged content.
 		if ce := cw.fc.logger.Check(zap.DebugLevel, "discarding captured response"); ce != nil {

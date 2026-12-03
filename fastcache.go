@@ -403,16 +403,22 @@ func (fc *FastCache) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 						if uri == "" {
 							continue // opaque URI — no origin-form to key on
 						}
-						host := ref.Host
-						if host == "" {
-							host = r.Host
+						// §4.4: never invalidate a URI on a different
+						// origin than the request's.
+						if ref.Host != "" && !strings.EqualFold(ref.Host, r.Host) {
+							continue
 						}
-						fc.idx.purge(host+uri, "invalidate")
+						if ref.Scheme != "" && !strings.EqualFold(ref.Scheme, requestScheme(r)) {
+							continue
+						}
+						host := r.Host
+						scheme := keyScheme(r)
+						fc.idx.purge(schemeKey(scheme, host, uri), "invalidate")
 						// Absolute-form requests (RequestURI carries the
 						// whole URI) store under host+full URI — purge that
 						// spelling too.
 						if full := ref.String(); full != uri {
-							fc.idx.purge(host+full, "invalidate")
+							fc.idx.purge(schemeKey(scheme, host, full), "invalidate")
 						}
 					}
 				}
@@ -921,11 +927,30 @@ func (s *statusRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return h.Hijack()
 }
 
+// requestScheme is the scheme the client addressed: the absolute-form
+// request-target's when present, otherwise inferred from the connection.
+func requestScheme(r *http.Request) string {
+	if r.URL.Scheme != "" {
+		return r.URL.Scheme
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+
+	return "http"
+}
+
 // serveEntry writes a cached variant to the client. now is the timestamp
 // the hit was evaluated at (lookup already read the clock — hits must not
 // pay for it again). cs holds RFC 9211 Cache-Status parameters describing
 // how the hit was reached (e.g. "hit", "fwd=stale", "collapsed").
 func (fc *FastCache) serveEntry(w http.ResponseWriter, r *http.Request, e *entry, next caddyhttp.Handler, now int64, cs ...string) error {
+	return fc.serveEntryHeaders(w, r, e, *e.headers.Load(), next, now, cs...)
+}
+
+// serveEntryHeaders is serveEntry with the response headers supplied by the
+// caller instead of the entry's stored ones.
+func (fc *FastCache) serveEntryHeaders(w http.ResponseWriter, r *http.Request, e *entry, hdrs http.Header, next caddyhttp.Handler, now int64, cs ...string) error {
 	// RAM tier first; otherwise open the body file for sendfile.
 	var (
 		body *[]byte
@@ -958,7 +983,6 @@ func (fc *FastCache) serveEntry(w http.ResponseWriter, r *http.Request, e *entry
 
 	h := w.Header()
 
-	hdrs := *e.headers.Load()
 	maps.Copy(h, hdrs)
 
 	h["Cache-Status"] = []string{"fastcache; " + strings.Join(cs, "; ")}

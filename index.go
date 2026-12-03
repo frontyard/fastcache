@@ -9,6 +9,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"maps"
@@ -29,10 +30,11 @@ import (
 )
 
 // fileMagic identifies cache entry files written by this plugin. FCH2
-// changed the varyKey encoding (length-prefixed, all header values); older
-// metas carry keys a lookup would never recompute, so they are rejected and
-// reaped at rebuild.
-var fileMagic = []byte{'F', 'C', 'H', '2'}
+// changed the varyKey encoding (length-prefixed, all header values); FCH3
+// prefixed the default base key with the request scheme. Older metas carry
+// keys a lookup would never recompute, so they are rejected and reaped at
+// rebuild.
+var fileMagic = []byte{'F', 'C', 'H', '3'}
 
 // metaHeader is the serialized sidecar for one entry (written to
 // <bodyfile>.meta). Keeping meta and body in separate files lets the body be
@@ -61,7 +63,7 @@ type entry struct {
 	metaPath       string // sidecar meta file
 	size           int64  // body size
 	fileSize       int64  // body + meta, for disk accounting
-	purgeAt        uint64 // purgeSeq snapshot at capture start; commit aborts if it moved
+	purgeAt        uint64 // purgeGen(baseKey) snapshot at capture start; commit aborts if it moved
 	body           atomic.Pointer[[]byte]
 	headers        atomic.Pointer[http.Header]
 	storedAt       atomic.Int64
@@ -173,8 +175,9 @@ type index struct {
 	memSize   atomic.Int64
 	diskSize  atomic.Int64
 	fileCount atomic.Int64
-	fileSeq   atomic.Uint64 // unique suffix for body files; seeded from the wall clock
-	purgeSeq  atomic.Uint64 // bumped by every purge; in-flight captures compare
+	fileSeq   atomic.Uint64               // unique suffix for body files; seeded from the wall clock
+	purgeGens [purgeStripes]atomic.Uint64 // per-key-stripe purge generations; see purgeGen
+	purgeSeed maphash.Seed
 
 	expQueue  expiryHeap
 	heapMu    sync.Mutex
@@ -225,6 +228,7 @@ func newIndex(cfg *FastCache) *index {
 		sweepStop: make(chan struct{}),
 		metrics:   newCacheMetrics(cfg.Name),
 		logger:    cfg.logger,
+		purgeSeed: maphash.MakeSeed(),
 	}
 
 	// Seeding from the clock keeps file names unique across restarts: a
@@ -339,7 +343,7 @@ func (ix *index) commit(e *entry) {
 	// insert must not let the new entry resurrect just-removed content —
 	// re-verify before calling it committed. The dropFile covers the lost
 	// commit-race case too: our files are orphaned whichever way we lost.
-	if v, ok := ix.entries.Load(e.key); !ok || v != e || ix.purgeSeq.Load() != e.purgeAt {
+	if v, ok := ix.entries.Load(e.key); !ok || v != e || ix.purgeGen(e.baseKey).Load() != e.purgeAt {
 		if ce := ix.logger.Check(zap.DebugLevel, "commit aborted; entry raced a purge"); ce != nil {
 			ce.Write(zap.String("key", e.key))
 		}
@@ -1062,11 +1066,25 @@ func (ix *index) rebuild() error {
 // the 304's header fields replace same-named stored fields, freshness
 // deadlines are recomputed, and the meta sidecar is rewritten so the update
 // survives a restart. The body file is untouched.
-func (ix *index) refresh304(e *entry, h http.Header) {
+//
+// The merged headers face the same storability rules as a full response:
+// when they carry no-store or private, or the 304 sets a cookie without
+// store_set_cookie, the entry is left untouched and false is returned with
+// the merged headers — the caller serves them to this client only and
+// drops the entry.
+func (ix *index) refresh304(e *entry, h http.Header) (http.Header, bool) {
 	old := *e.headers.Load()
 	merged := make(http.Header, len(old)+len(h))
 	maps.Copy(merged, old)
 	maps.Copy(merged, cacheableHeaders(h))
+
+	cc := responseCC(merged)
+	_, noStore := cc["no-store"]
+	_, private := cc["private"]
+	if noStore || private || (!ix.storeCookie && len(merged.Values("Set-Cookie")) > 0) {
+		return merged, false
+	}
+
 	e.headers.Store(&merged)
 
 	now := time.Now()
@@ -1083,6 +1101,8 @@ func (ix *index) refresh304(e *entry, h http.Header) {
 
 	ix.scheduleExpiry(e)
 	ix.persistMeta(e)
+
+	return merged, true
 }
 
 // persistMeta rewrites an entry's meta sidecar after an in-place update.
@@ -1129,15 +1149,25 @@ func (ix *index) persistMeta(e *entry) {
 	}
 }
 
+// purgeStripes is the number of purge generation counters. Base keys hash
+// onto them with a per-process random seed, so a purge only aborts
+// in-flight captures of its own key (plus a ~1/purgeStripes collision
+// chance an outside client cannot aim at a chosen key).
+const purgeStripes = 4096
+
+// purgeGen returns the purge generation counter guarding base.
+func (ix *index) purgeGen(base string) *atomic.Uint64 {
+	return &ix.purgeGens[maphash.String(ix.purgeSeed, base)%purgeStripes]
+}
+
 // purge removes the whole variant set for a base key; reason feeds the
 // evictions_total metric ("purge" for explicit/admin purges, "invalidate"
 // for unsafe-method invalidation).
 func (ix *index) purge(base, reason string) int {
-	// Bump the generation first: a capture that began before this purge
-	// must not commit the just-purged content afterwards. One counter for
-	// all keys — a purge may also abort an unrelated in-flight store,
-	// which merely costs a re-fetch.
-	ix.purgeSeq.Add(1)
+	// Bump the key's generation first, even with no mapping yet: a capture
+	// for this key that began before the purge must not commit the
+	// just-purged content afterwards (first fills included).
+	ix.purgeGen(base).Add(1)
 
 	v, ok := ix.mappings.Load(base)
 	if !ok {
@@ -1168,10 +1198,28 @@ func (ix *index) purge(base, reason string) int {
 	return len(toDelete)
 }
 
-// baseKey is the cache key before the vary suffix: host + requestURI, or
-// the configured cache_key placeholder template when set.
+// baseKey is the cache key before the vary suffix: scheme://host +
+// requestURI, or the configured cache_key placeholder template when set.
+// The scheme keeps HTTP and HTTPS responses (e.g. an HTTP->HTTPS redirect)
+// from sharing an entry.
 func baseKey(r *http.Request) string {
-	return r.Host + r.RequestURI
+	return schemeKey(keyScheme(r), r.Host, r.RequestURI)
+}
+
+// schemeKey builds a default-format base key; every computed default key
+// (lookup, purge, invalidation) must go through it.
+func schemeKey(scheme, host, uri string) string {
+	return scheme + "://" + host + uri
+}
+
+// keyScheme is the connection's scheme, matching caddy's
+// {http.request.scheme} — not the client-supplied absolute-form target's.
+func keyScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+
+	return "http"
 }
 
 func (ix *index) baseKey(r *http.Request) string {
