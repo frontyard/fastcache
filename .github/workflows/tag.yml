@@ -94,10 +94,14 @@ jobs:
           git checkout -b "$SCRATCH"
           git add CHANGELOG.md
           git commit -m "Update CHANGELOG.md for $TAG"
-          git push origin "$SCRATCH"
-          gh pr create --base "$BRANCH" --head "$SCRATCH" \
-            --title "Update CHANGELOG.md for $TAG" \
-            --body "Automated changelog update for $TAG."
+          # -f: a scratch branch may linger from a failed earlier attempt.
+          git push -f origin "$SCRATCH"
+          # An open PR may also linger from a failed attempt — reuse it.
+          if ! gh pr view "$SCRATCH" >/dev/null 2>&1; then
+            gh pr create --base "$BRANCH" --head "$SCRATCH" \
+              --title "Update CHANGELOG.md for $TAG" \
+              --body "Automated changelog update for $TAG."
+          fi
           # Required checks take a few seconds to register on the new branch —
           # wait a beat so --watch doesn't exit before they appear.
           sleep 30
