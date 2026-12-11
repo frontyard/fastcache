@@ -8,9 +8,9 @@ A standalone Caddy HTTP handler (`http.handlers.fastcache`, Caddyfile directive
 
 - a **RAM tier** bounded by `memory_size`, holding small bodies and serving
   hits with a single `Write`. Only bodies up to `promote_below` (default
-  16KB) are promoted — for larger bodies `sendfile` from the kernel page
+  16KiB) are promoted — for larger bodies `sendfile` from the kernel page
   cache beats a Go-heap copy to the socket by ~25% (measured), while under
-  ~16KB the open/sendfile syscall overhead dominates and the RAM copy wins.
+  ~16KiB the open/sendfile syscall overhead dominates and the RAM copy wins.
   This is why nginx needs no RAM tier: the page cache already is one.
 - a **disk tier** bounded by `disk_size`, serving bodies from a plain `*os.File`
   so the kernel can `sendfile`/`splice` them. Set `disk_size 0` for RAM-only
@@ -79,8 +79,8 @@ COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 http://localhost:9083 {
     fastcache {
         path                     /var/cache/fastcache
-        memory_size              64MB
-        disk_size                1GB
+        memory_size              64MiB
+        disk_size                1GiB
         ttl                      1h
         stale_while_revalidate   30s
         max_items                100000
@@ -104,8 +104,8 @@ response into the cache while streaming it to the client.
 |-------------------------------|---------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `path`                        | `/var/cache/fastcache`          | Directory for body files + `.meta` sidecars                                                                                                                                              |
 | `name`                        | none                            | Instance name for the `name` metric label; unnamed instances aggregate under `name=""`                                                                                                   |
-| `memory_size`                 | `64MB`                          | RAM body-tier budget (humanize sizes or bytes); `0` = disk-only mode                                                                                                                     |
-| `disk_size`                   | `1GB`                           | Disk-tier budget; `0` = RAM-only mode (no files, no persistence)                                                                                                                         |
+| `memory_size`                 | `64MiB`                         | RAM body-tier budget (humanize sizes or bytes); `0` = disk-only mode                                                                                                                     |
+| `disk_size`                   | `1GiB`                          | Disk-tier budget; `0` = RAM-only mode (no files, no persistence)                                                                                                                         |
 | `max_items`                   | unlimited                       | Cap on cached entries                                                                                                                                                                    |
 | `ttl`                         | `1h`                            | Fallback freshness when the response carries no `max-age`/`s-maxage`/`Expires`                                                                                                           |
 | `stale_while_revalidate`      | `0` (off)                       | Serve an expired entry while one background refresh runs                                                                                                                                 |
@@ -119,8 +119,17 @@ response into the cache while streaming it to the client.
 | `disable_touch_on_hit`        | off                             | Skip the LRU timestamp update on hits (rarely needed — the touch is a coarse atomic write)                                                                                               |
 | `purge_allow`                 | loopback only                   | IPs/CIDRs allowed to send `PURGE`                                                                                                                                                        |
 | `honor_request_cache_control` | off                             | Honor client `no-cache`/`no-store`/`Pragma` as a bypass (default ignores them, nginx-style)                                                                                              |
-| `promote_below`               | `16KB`                          | Only bodies up to this size promote to the RAM tier; larger ones always serve via sendfile. `0` = never promote                                                                          |
+| `promote_below`               | `16KiB`                         | Only bodies up to this size promote to the RAM tier; larger ones always serve via sendfile. `0` = never promote                                                                          |
 | `store_set_cookie`            | off                             | Store responses carrying `Set-Cookie`. Off by default: a stored cookie is replayed to every later client (session fixation). Only enable for upstreams whose Set-Cookie is safe to share |
+
+Size values may be bare byte counts or use suffixes parsed by go-humanize:
+`KB`, `MB`, and `GB` are decimal powers of 1000, while `KiB`, `MiB`,
+and `GiB` are binary powers of 1024. The built-in size defaults use binary
+sizes, so they are shown with IEC units above.
+
+Duration values use Caddy's syntax: the standard Go units (`ns`, `us`,
+`ms`, `s`, `m`, `h`) plus `d` for 24-hour days. Fractional and compound
+values are accepted (`1.5h`, `2d3h`); years (`y`) are not supported.
 
 `path` must be a dedicated directory per `fastcache` block — the cache owns
 its contents (rebuild removes orphaned fastcache files; foreign files are
@@ -197,7 +206,7 @@ loopback by default):
 - `GET /fastcache/keys` — list all cached base keys across instances, sorted
 - `DELETE /fastcache/purge` with `{"pattern": "<RE2>"}` — evict every base
   key matching the regex (all variants), e.g. `{"pattern": "/static/"}`.
-  The request body is capped at 1MB and `pattern` must be a valid RE2.
+  The request body is capped at 1MiB and `pattern` must be a valid RE2.
 
 ### Stale modes
 
@@ -509,7 +518,7 @@ runs 1–3 ran under normal desktop load, worth ±15% either way.
 and souin roughly doubled vs their loaded-machine numbers, compressing
 their ratios. nginx is unaffected (no GC; ~264k in both clean-room runs).
 
-‡ run 6 adds `promote_below` (default 16KB): the 64KiB test body now
+‡ run 6 adds `promote_below` (default 16KiB): the 64KiB test body now
 exceeds the promotion threshold, so hits serve via `sendfile` from the
 page cache instead of a heap `Write` — ~250k, i.e. **93% of nginx** on
 a machine nginx itself tops out near 268k.
