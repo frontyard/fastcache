@@ -14,13 +14,13 @@ A standalone Caddy HTTP handler (`http.handlers.fastcache`, Caddyfile directive
   This is why nginx needs no RAM tier: the page cache already is one.
 - a **disk tier** bounded by `disk_size`, serving bodies from a plain `*os.File`
   so the kernel can `sendfile`/`splice` them. Set `disk_size 0` for RAM-only
-  mode: nothing is written to disk and nothing survives a restart — useful for
-  a small hot set (a small site). Bodies larger than
-  `memory_size` are then uncacheable, and RAM pressure evicts whole entries
-  instead of demoting them to disk. Conversely `memory_size 0` gives a
-  disk-only cache: bodies never occupy Go heap, and hits still ride the
-  kernel page cache via `sendfile` — suited to working sets far larger than
-  RAM. Setting both to `0` stores nothing (a pass-through).
+  mode: nothing is written to disk and nothing survives a restart — useful
+  for a small hot set. Bodies larger than `memory_size` are then uncacheable,
+  and RAM pressure evicts whole entries instead of demoting them to disk.
+  Conversely `memory_size 0` gives a disk-only cache: bodies never occupy Go
+  heap, and hits still ride the kernel page cache via `sendfile` — suited to
+  working sets far larger than RAM. Setting both to `0` stores nothing (a
+  pass-through).
 
 The index lives in memory and is rebuilt from on-disk metadata at startup, so
 the cache survives restarts.
@@ -59,8 +59,7 @@ This produces a `./caddy` binary. Verify the module and the admin API are in:
 #   admin.api.fastcache
 ```
 
-The module self-registers via `init()` — nothing else is needed in the
-binary. For the JSON config (no Caddyfile), the handler module ID is
+For the JSON config (no Caddyfile), the handler module ID is
 `http.handlers.fastcache` inside an app's `routes`/`handle` chain; the
 `fastcache` directive maps onto it.
 
@@ -116,7 +115,7 @@ response into the cache while streaming it to the client.
 | `lock_timeout`                | `30s`                           | How long a coalesced request may wait on an in-flight fill/revalidation (nginx `proxy_cache_lock_timeout`); on expiry it fetches upstream itself (`0` = unbounded)                       |
 | `cache_key`                   | `{scheme}://{host}{requestURI}` | Cache key as a caddy placeholder template, e.g. `{http.request.scheme}://{http.request.host}{http.request.uri.path}`                                                                     |
 | `match_header`                | none                            | Store only responses whose header `<name>` equals one of the given values (repeatable)                                                                                                   |
-| `vary`                        | none                            | Whitelist of `Vary` header names to key on                                                                                                                                               |
+| `vary`                        | none                            | Whitelist of `Vary` header names to key on — see Compression and `encode`                                                                                                                |
 | `disable_touch_on_hit`        | off                             | Skip the LRU timestamp update on hits (rarely needed — the touch is a coarse atomic write)                                                                                               |
 | `purge_allow`                 | loopback only                   | IPs/CIDRs allowed to send `PURGE`                                                                                                                                                        |
 | `honor_request_cache_control` | off                             | Honor client `no-cache`/`no-store`/`Pragma` as a bypass (default ignores them, nginx-style)                                                                                              |
@@ -125,9 +124,8 @@ response into the cache while streaming it to the client.
 
 `path` must be a dedicated directory per `fastcache` block — the cache owns
 its contents (rebuild removes orphaned fastcache files; foreign files are
-left alone but don't share the directory anyway). Two blocks pointing at the
-same `path` index and evict each other's entries; the second one logs a
-warning at provision.
+left alone). Two blocks pointing at the same `path` index and evict each
+other's entries; the second one logs a warning at provision.
 
 ### Examples
 
@@ -138,7 +136,8 @@ cache_key {http.request.scheme}://{http.request.host}{http.request.uri.path}?lan
 # Cache only responses the upstream opted into
 match_header X-Cacheable yes true
 
-# One variant per compression scheme and device class
+# Key variants on upstream Vary headers — compression schemes only when
+# the upstream itself compresses (see "Compression and encode")
 vary Accept-Encoding X-Device-Class
 
 # Purge allowed from a private range plus one admin host
@@ -294,6 +293,58 @@ retention window: an entry lives until `expiry + max(swr, sie)`.
   `fwd=uri-miss; stored; key="…"` (stored miss), `fwd=request` (bypass),
   `fwd-status=N` (upstream status when stale masked an error), and
   `collapsed` on singleflight followers.
+
+### Compression and `encode`
+
+In the default directive order `encode` runs before `templates` and
+`fastcache` after it, so the cache sits *inside* the compression
+middleware: the capture tee sees the exact bytes the upstream produced,
+before `encode` compresses them for the client. With an upstream that
+serves identity (uncompressed) responses:
+
+- the stored body is the raw, uncompressed representation;
+- on a hit those bytes flow back out through `encode`, which negotiates
+  compression fresh against each client's `Accept-Encoding` — one entry
+  correctly serves gzip, br, zstd, and identity clients alike, and no
+  `vary Accept-Encoding` is needed for it;
+- the costs are compression CPU on every hit and uncompressed bodies in
+  both tiers.
+
+Nothing in the chain transcodes. fastcache stores and replays bytes
+verbatim with no encoding awareness, and `encode` compresses only
+identity responses — anything already carrying `Content-Encoding` passes
+through untouched. Whether compressed bytes land in the cache is
+therefore decided entirely at the upstream. `reverse_proxy` forwards the
+client's `Accept-Encoding` opaquely (Go's transport transparently
+decompresses only when it added the header itself), so an upstream that
+compresses has its compressed bodies captured as-is:
+
+- **`Vary: Accept-Encoding` present** — required of a negotiating
+  upstream (RFC 9110 §12.5.5): the response is never stored unless
+  `Accept-Encoding` is whitelisted in `vary`; the only signs are a
+  `Cache-Status` lacking `stored` and a debug-level log. With the
+  whitelist, variants are keyed on the *verbatim* header value —
+  `gzip, br` and `br, gzip` are distinct entries even when they
+  negotiate to the same encoding, so expect duplication across browser
+  `Accept-Encoding` strings. Correctness holds because every request
+  mapping onto one variant presented identical negotiation input.
+- **`Vary` absent**: a single shared variant — whatever encoding the
+  first fill captured is replayed to every later client regardless of
+  what it accepts, including clients accepting nothing. That
+  cross-encoding poisoning is the upstream's RFC violation, but the
+  cache replicates it faithfully.
+
+The clean deployment is to let `encode` own compression end to end:
+disable compression at the backend so upstreams always serve identity —
+one variant per URL then covers every client with correct per-request
+negotiation. Storing compressed bytes instead, to save the per-hit
+compression CPU, means moving fastcache ahead of `encode` (`order
+fastcache before encode`, or writing it before `encode` inside the same
+`route` block). The capture then sees post-compression bytes plus the
+`Vary: Accept-Encoding` that `encode` adds itself — hits serve the
+stored encoding directly, skipping recompression — but `vary
+Accept-Encoding` becomes mandatory for anything compressible to cache
+at all, with the verbatim-key duplication above.
 
 ### Metrics
 
@@ -463,8 +514,7 @@ exceeds the promotion threshold, so hits serve via `sendfile` from the
 page cache instead of a heap `Write` — ~250k, i.e. **93% of nginx** on
 a machine nginx itself tops out near 268k.
 
-**Run provenance** (code state at each measurement; omitted reruns
-measured only machine drift or a stale binary):
+**Run provenance** (code state at each measurement):
 
 - run 1 — initial two-tier index + atomic/sync.Map correctness fixes
 - run 2 — + hit-path micro-opts (direct slice `Write`, direct header-map
@@ -484,10 +534,7 @@ the default configuration. A controlled A/B showed the flag costs nothing
 measurable (the recency timestamp stores at most once per
 `touchGranularity`), and a CPU profile of the hit path puts all
 recently-added per-hit work — metrics counter, `Cache-Status` parameter,
-atomic field loads — at ~1.5% of CPU. Run 4 reproducing run 3's ~175k on
-the quiet machine confirms the apparent regression in the first
-default-config run (151k, stale binary, omitted) was ambient noise,
-not code.
+atomic field loads — at ~1.5% of CPU.
 
 - `ab` saturates at ~50k req/s (single-threaded client) — the wrk column
   is the measurement.
