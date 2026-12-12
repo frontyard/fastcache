@@ -1,5 +1,11 @@
 name: Tag release
 
+# RELEASE_TOKEN must be a fine-grained personal access token scoped to this
+# repository with Contents and Pull requests both set to Read and write.
+# The built-in GITHUB_TOKEN cannot be used here: pull requests it creates
+# require manual approval before their workflows run, so unattended
+# code-scanning and code-quality merge protection cannot complete.
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,53 +20,248 @@ on:
         default: true
 
 permissions:
-  contents: write # required to push the tag
+  contents: read # the GITHUB_TOKEN only needs read access; RELEASE_TOKEN performs writes
+
+# Serialize releases so concurrent runs cannot race the changelog PR, merge, or tag.
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
 
 jobs:
-  checks:
-    if: inputs.run_checks
-    uses: ./.github/workflows/ci.yml
-
-  tag:
-    name: create + push tag
+  preflight:
+    name: validate inputs
     runs-on: ubuntu-latest
-    needs: checks
-    if: >-
-      always() && !cancelled() &&
-      (inputs.run_checks == false || needs.checks.result == 'success')
     steps:
-      - uses: actions/checkout@v7
-
       - name: validate tag
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          set -e
           if ! echo "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?'; then
             echo "::error::tag '$TAG' is not valid semver (expected e.g. v1.2.3 or v1.0.0-rc.1)"
             exit 1
           fi
+
+      - name: validate release token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::Missing RELEASE_TOKEN secret. Create a fine-grained personal access token scoped to this repository with Contents and Pull requests both set to Read and write, then store it as RELEASE_TOKEN."
+            exit 1
+          fi
+          if ! GH_TOKEN="$RELEASE_TOKEN" gh api -X GET "repos/$GITHUB_REPOSITORY" --silent; then
+            echo "::error::RELEASE_TOKEN is invalid or cannot access this repository"
+            exit 1
+          fi
+
+  checks:
+    if: inputs.run_checks
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: changelog + merge + tag
+    runs-on: ubuntu-latest
+    needs: [preflight, checks]
+    if: >-
+      always() && !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (inputs.run_checks == false || needs.checks.result == 'success')
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: validate tag uniqueness
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
           if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
             echo "::error::tag $TAG already exists"
             exit 1
           fi
 
-      - name: validate changelog
+      - name: update changelog
         env:
           TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           VERSION="${TAG#v}"
-          if ! grep -q "^## \[${VERSION}\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## [${VERSION}]' heading — run 'Prepare release' on dev and merge it to $(basename "$GITHUB_REF") first"
+          DATE="$(date -u +%F)"
+
+          if ! grep -q '^## \[Unreleased\]$' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [Unreleased]' heading"
             exit 1
+          fi
+          if grep -qF "## [${VERSION}]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md already has a '## [${VERSION}]' heading"
+            exit 1
+          fi
+
+          # Insert the release heading right after '## [Unreleased]'
+          sed -i "0,/^## \[Unreleased\]\$/s/^## \[Unreleased\]\$/&\n\n## [${VERSION}] - ${DATE}/" CHANGELOG.md
+
+          # Repoint the [Unreleased] link at the new tag and add a compare link for the release
+          PREV="$(sed -n 's|^\[Unreleased\]: .*/compare/\(v[^ ]*\)\.\.\.HEAD.*|\1|p' CHANGELOG.md | head -1)"
+          if [ -n "$PREV" ]; then
+            sed -i "s|^\[Unreleased\]: \(https://[^ ]*/compare/\)[^ ]*\$|[Unreleased]: \1${TAG}...HEAD\n[${VERSION}]: \1${PREV}...${TAG}|" CHANGELOG.md
+          else
+            echo "::warning::no '[Unreleased]' compare link found; adding a release link instead"
+            printf '[Unreleased]: https://github.com/%s/compare/%s...HEAD\n[%s]: https://github.com/%s/releases/tag/%s\n' \
+              "$REPO" "$TAG" "$VERSION" "$REPO" "$TAG" >> CHANGELOG.md
+          fi
+
+      - name: push changelog PR
+        id: changelog_pr
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          if [ "$BRANCH" = "$GITHUB_REF" ]; then
+            echo "::error::workflow was not dispatched on a branch (ref: $GITHUB_REF)"
+            exit 1
+          fi
+
+          SCRATCH="changelog/$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$SCRATCH"
+          git add CHANGELOG.md
+          git commit -m "Update CHANGELOG.md for $TAG"
+          HEAD_SHA="$(git rev-parse HEAD)"
+
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          PRS="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all \
+            -f "head=$OWNER:$SCRATCH" \
+            -f base="$BRANCH" \
+            -f per_page=100 | jq --arg base "$BRANCH" '[.[] | select(.base.ref == $base)] | sort_by(.created_at) | reverse')"
+          PR_COUNT="$(jq 'length' <<<"$PRS")"
+
+          if [ "$PR_COUNT" -gt 0 ]; then
+            NUMBER="$(jq -r '.[0].number' <<<"$PRS")"
+            URL="$(jq -r '.[0].html_url' <<<"$PRS")"
+            if [ "$(jq -r '.[0].merged_at != null' <<<"$PRS")" = "true" ]; then
+              STATE="MERGED"
+            elif [ "$(jq -r '.[0].state' <<<"$PRS")" = "open" ]; then
+              STATE="OPEN"
+              git push -f origin "$SCRATCH"
+            else
+              echo "::error::a closed, unmerged changelog PR already exists for $SCRATCH: $URL"
+              echo "::error::reopen or delete that PR and scratch branch before retrying"
+              exit 1
+            fi
+          else
+            git push -f origin "$SCRATCH"
+            CREATED="$(gh api "repos/$GITHUB_REPOSITORY/pulls" \
+              -f title="Update CHANGELOG.md for $TAG" \
+              -f head="$SCRATCH" \
+              -f base="$BRANCH" \
+              -f body="Automated changelog update for $TAG.")"
+            NUMBER="$(jq -r '.number' <<<"$CREATED")"
+            URL="$(jq -r '.html_url' <<<"$CREATED")"
+            STATE="OPEN"
+          fi
+
+          {
+            echo "number=$NUMBER"
+            echo "state=$STATE"
+            echo "head_sha=$HEAD_SHA"
+            echo "url=$URL"
+          } >> "$GITHUB_OUTPUT"
+          echo "Changelog PR: $URL"
+
+      - name: merge changelog PR
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          PR_NUMBER: ${{ steps.changelog_pr.outputs.number }}
+          PR_STATE: ${{ steps.changelog_pr.outputs.state }}
+          PR_HEAD_SHA: ${{ steps.changelog_pr.outputs.head_sha }}
+          PR_URL: ${{ steps.changelog_pr.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ "$PR_STATE" = "MERGED" ]; then
+            echo "Changelog PR was already merged."
+            exit 0
+          fi
+
+          MERGED=false
+          for attempt in $(seq 1 40); do
+            PR="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+            if [ "$(jq -r '.merged' <<<"$PR")" = "true" ]; then
+              MERGED=true
+              break
+            fi
+            if [ "$(jq -r '.state' <<<"$PR")" != "open" ]; then
+              echo "::error::changelog PR was closed before it could be merged: $PR_URL"
+              exit 1
+            fi
+
+            MERGEABLE="$(jq -r 'if .mergeable == null then "unknown" else .mergeable end' <<<"$PR")"
+            MERGE_STATE="$(jq -r '.mergeable_state // "unknown"' <<<"$PR")"
+            echo "Merge state: $MERGE_STATE, mergeable: $MERGEABLE (attempt $attempt/40)"
+
+            if [ "$MERGE_STATE" = "dirty" ]; then
+              echo "::error::changelog PR has merge conflicts: $PR_URL"
+              exit 1
+            fi
+
+            if [ "$MERGEABLE" = "true" ]; then
+              if gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/merge" \
+                -f sha="$PR_HEAD_SHA" \
+                -f merge_method=merge; then
+                MERGED=true
+                break
+              fi
+              echo "Merge attempt failed; continuing to wait for code scanning/code quality evaluation"
+            fi
+            sleep 15
+          done
+
+          if [ "$MERGED" != "true" ]; then
+            echo "::error::timed out waiting to merge $PR_URL"
+            exit 1
+          fi
+
+          SCRATCH="changelog/$TAG"
+          if git ls-remote --heads origin "$SCRATCH" | grep -q .; then
+            git push origin --delete "$SCRATCH" || echo "::warning::merged, but could not delete scratch branch $SCRATCH"
           fi
 
       - name: tag + push
         env:
           TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          PR_NUMBER: ${{ steps.changelog_pr.outputs.number }}
         run: |
-          set -e
+          set -euo pipefail
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          MERGE_SHA=""
+          for attempt in $(seq 1 20); do
+            MERGE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.merge_commit_sha // empty')"
+            if [ -n "$MERGE_SHA" ] && [ "$MERGE_SHA" != "null" ]; then
+              break
+            fi
+            MERGE_SHA=""
+            sleep 3
+          done
+
+          if [ -z "$MERGE_SHA" ]; then
+            echo "::error::could not determine the changelog PR merge commit"
+            exit 1
+          fi
+
+          git fetch origin "$BRANCH"
+          if ! git cat-file -e "$MERGE_SHA^{commit}"; then
+            echo "::error::merge commit $MERGE_SHA was not found after fetching $BRANCH"
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG" "${{ github.sha }}"
+          git tag -a "$TAG" -m "Release $TAG" "$MERGE_SHA"
           git push origin "refs/tags/$TAG"
