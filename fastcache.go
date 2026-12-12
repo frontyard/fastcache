@@ -63,8 +63,8 @@ func init() {
 //	route {
 //	    fastcache {
 //	        path        /var/cache/fastcache
-//	        memory_size 64MB
-//	        disk_size   1GB
+//	        memory_size 64MiB
+//	        disk_size   1GiB
 //	        ttl         1h
 //	    }
 //	    reverse_proxy origin:8000
@@ -80,10 +80,10 @@ type FastCache struct {
 	Name string `json:"name,omitempty"`
 
 	// MemorySize is the RAM body-tier budget as a humanize size or byte
-	// count (default "64MB"); "0" selects disk-only mode.
+	// count (default "64MiB"); "0" selects disk-only mode.
 	MemorySize string `json:"memory_size,omitempty"`
 
-	// DiskSize is the disk-tier budget (default "1GB"); "0" selects
+	// DiskSize is the disk-tier budget (default "1GiB"); "0" selects
 	// RAM-only mode — no files and no persistence across restarts.
 	DiskSize string `json:"disk_size,omitempty"`
 
@@ -132,7 +132,7 @@ type FastCache struct {
 	HonorRequestCC bool `json:"honor_request_cache_control,omitempty"`
 
 	// PromoteBelow bounds which body sizes promote into the RAM tier;
-	// larger bodies always serve via sendfile (default "16KB"; "0"
+	// larger bodies always serve via sendfile (default "16KiB"; "0"
 	// disables promotion entirely).
 	PromoteBelow string `json:"promote_below,omitempty"`
 
@@ -291,7 +291,7 @@ func parseDuration(v string, def time.Duration) (time.Duration, error) {
 		return def, nil
 	}
 
-	return time.ParseDuration(v)
+	return caddy.ParseDuration(v)
 }
 
 // parseStatusTTLs converts the configured status→duration-string map into
@@ -303,7 +303,7 @@ func parseStatusTTLs(m map[int]string) (map[int]time.Duration, error) {
 
 	out := make(map[int]time.Duration, len(m))
 	for code, s := range m {
-		d, err := time.ParseDuration(s)
+		d, err := caddy.ParseDuration(s)
 		if err != nil {
 			return nil, fmt.Errorf("status %d: %w", code, err)
 		}
@@ -1029,7 +1029,7 @@ func (fc *FastCache) serveEntryHeaders(w http.ResponseWriter, r *http.Request, e
 			// private buffer. Sendfile still works: the conn's sendfile
 			// probe type-asserts the source to syscall.Conn, which the
 			// forwarded SyscallConn keeps exposing. With no ReadFrom the
-			// pooled buffer avoids a fresh 32KB allocation per hit.
+			// pooled buffer avoids a fresh 32KiB allocation per hit.
 			bufp := copyBufPool.Get().(*[]byte)
 			_, _ = io.CopyBuffer(w, fileNoWT{f}, *bufp)
 			copyBufPool.Put(bufp)

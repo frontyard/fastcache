@@ -2598,6 +2598,55 @@ func TestCacheStatusParams(t *testing.T) {
 	}
 }
 
+func TestParseDurationCaddySyntax(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"", time.Hour, false},
+		{"250ms", 250 * time.Millisecond, false},
+		{"1h30m", 90 * time.Minute, false},
+		{"1d", 24 * time.Hour, false},
+		{"1.5d", 36 * time.Hour, false},
+		{"2d3h", 51 * time.Hour, false},
+		{"1y", 0, true},
+		{"tomorrow", 0, true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := parseDuration(tc.input, time.Hour)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseDuration(%q) succeeded, want error", tc.input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseDuration(%q): %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseDuration(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseStatusTTLsCaddySyntax(t *testing.T) {
+	got, err := parseStatusTTLs(map[int]string{404: "1d", 500: "12h"})
+	if err != nil {
+		t.Fatalf("parseStatusTTLs: %v", err)
+	}
+	if got[404] != 24*time.Hour || got[500] != 12*time.Hour {
+		t.Fatalf("parseStatusTTLs = %v", got)
+	}
+
+	for _, input := range []string{"", "1y"} {
+		if _, err := parseStatusTTLs(map[int]string{404: input}); err == nil {
+			t.Fatalf("parseStatusTTLs accepted %q", input)
+		}
+	}
+}
+
 // TestProvisionAndCleanup exercises the module lifecycle: Provision parses
 // config, builds the index, registers the instance; Cleanup unregisters it
 // and stops the background goroutines.
@@ -2606,7 +2655,7 @@ func TestProvisionAndCleanup(t *testing.T) {
 		Path:                 t.TempDir(),
 		MemorySize:           "16MB",
 		DiskSize:             "128MB",
-		TTL:                  "1h",
+		TTL:                  "1d",
 		StaleWhileRevalidate: "30s",
 		StaleIfError:         "1m",
 		PurgeAllow:           []string{"10.0.0.0/8"},
@@ -2619,7 +2668,8 @@ func TestProvisionAndCleanup(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	if fc.idx == nil || fc.memoryBytes != 16_000_000 || fc.swr != 30*time.Second || fc.sie != time.Minute {
+	if fc.idx == nil || fc.memoryBytes != 16_000_000 || fc.ttl != 24*time.Hour ||
+		fc.swr != 30*time.Second || fc.sie != time.Minute {
 		t.Fatal("Provision did not wire config into the index")
 	}
 

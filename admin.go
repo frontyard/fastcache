@@ -27,7 +27,7 @@ func init() {
 //	                         fastcache instances, sorted
 //	DELETE /fastcache/purge  {"pattern": "<RE2>"} — evicts every base key
 //	                         matching the regex, all variants; the body is
-//	                         capped at 1MB and pattern must be valid RE2
+//	                         capped at 1MiB and pattern must be valid RE2
 type adminAPI struct{}
 
 func (adminAPI) CaddyModule() caddy.ModuleInfo {
