@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Accept Caddy duration syntax for duration options, including `d` for 24-hour days across `ttl`, stale modes, timeouts, and `status_ttl` (`y` remains unsupported)
+
+### Changed
+
+- Document decimal SI versus binary IEC size suffixes and correct documented defaults/examples to `64MiB`, `1GiB`, and `16KiB`
+
 ## [1.3.0] - 2026-12-03
 
 ### Added
