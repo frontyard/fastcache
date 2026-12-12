@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Document decimal SI versus binary IEC size suffixes and correct documented defaults/examples to `64MiB`, `1GiB`, and `16KiB`
+- Consolidate automated release preparation and tagging into the single `Tag release` workflow and remove the separate `Prepare release` workflow
 
 ## [1.3.0] - 2026-12-03
 
